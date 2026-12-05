@@ -67,6 +67,11 @@ MAX_CORRELATION = 0.7                # BRAIN's self/prod correlation limit
 # and the grid no longer waits for the old variants to be settled.
 CHECK_WAIT = 60
 CORRELATION_WAIT = 60
+# 5 Dec: variants BRAIN refused were kept as 'simulated' and sent again pass after pass (17 refusals
+# at self-correlation ~0.99 since 24 Nov, j2apYeno and xAvLr1rn on 2 and 3 Dec), and after FRESH_DAYS
+# the grid simulated a submitted variant again, a twin of it. Refused variants are now failed and
+# not simulated again for FAILED_DAYS; a submitted variant's key is never simulated again.
+FAILED_DAYS = 14
 
 
 def migrate(conn: sqlite3.Connection) -> None:
@@ -153,10 +158,13 @@ def simulate_grid(conn, brain: Brain, account: str, st: dict | None = None, sele
     jobs = [(s, c, x) for x in sts for s in selections for c in combos]
     if missing_only:
         have = {_key(r["selection"], r["combo"], json.loads(r["settings"] or "{}")) for r in conn.execute(
-            f"""select selection, combo, settings from super_alphas where account=?
-                and created_at >= datetime('now', '-{FRESH_DAYS} days')
-                and not (status='failed' and detail like '%At least 10 component%'
-                         and created_at < datetime('now', '-1 day'))""", (account,))}
+            f"""select selection, combo, settings from super_alphas where account=? and (
+                  status='submitted'
+                  or (status='failed' and alpha_id not like 'err-%'
+                      and created_at >= datetime('now', '-{FAILED_DAYS} days'))
+                  or (created_at >= datetime('now', '-{FRESH_DAYS} days')
+                      and not (status='failed' and detail like '%At least 10 component%'
+                               and created_at < datetime('now', '-1 day'))))""", (account,))}
         # a scope refused for having < 10 submitted alphas is tried again after a day, not FRESH_DAYS:
         # HT52122's EUR D1 reached 10 on 23 Nov, two days after its variants were refused
         jobs = [j for j in jobs if _key(*j) not in have]
@@ -195,6 +203,21 @@ def simulate_grid(conn, brain: Brain, account: str, st: dict | None = None, sele
                 f"TO {i.get('turnover')} | {sel} | {combo}")
             n += 1
     return n
+
+
+def refused_checks(res: dict) -> dict:
+    """{check name: (result, value)} for the checks a refused submission names as FAIL / PENDING / ERROR.
+    Brain.submit gives them either as "NAME=RESULT" strings or as BRAIN's own body."""
+    out = {}
+    for c in ((res.get("body") or {}).get("is") or {}).get("checks") or []:
+        if c.get("result") in ("FAIL", "PENDING", "ERROR"):
+            out[c.get("name")] = (c["result"], c.get("value"))
+    refused = res.get("refused")
+    for x in refused if isinstance(refused, list) else []:
+        n, _, r = str(x).partition("=")
+        if r in ("FAIL", "PENDING", "ERROR"):
+            out.setdefault(n, (r, None))
+    return out
 
 
 def judge(checks: list[dict]) -> tuple[str, str]:
@@ -316,9 +339,16 @@ def run_account(conn, account: str, dry_run: bool, brain: Brain | None = None, l
         except Exception as e:
             res = {"submitted": False, "refused": f"error: {str(e)[:150]}"}
         if not res.get("submitted"):
+            bad = refused_checks(res)
+            failed = {n: v for n, (r, v) in bad.items() if r == "FAIL"}
             log("super_submit_failed", aid, res)
-            conn.execute("update super_alphas set detail=? where account=? and alpha_id=?",
-                         (f"refused: {res.get('refused')}", account, aid))
+            if "SUPER_SUBMISSION" in failed:
+                return {"status": "quota_full", "submitted": 0, "simulated": simulated}
+            # a FAIL (self-correlation with a submitted super alpha, turnover...) won't pass on a retry;
+            # only PENDING checks or an HTTP error leave the variant for the next pass
+            why = "refused: " + (", ".join(f"{n}={r}:{v}" for n, (r, v) in bad.items()) or str(res.get("refused"))[:200])
+            conn.execute(f"update super_alphas set {'status=' + repr('failed') + ', ' if failed else ''}detail=?, "
+                         "updated_at=current_timestamp where account=? and alpha_id=?", (why, account, aid))
             conn.commit()
             continue
         conn.execute("update super_alphas set status='submitted', detail=?, updated_at=current_timestamp "

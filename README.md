@@ -119,6 +119,8 @@ correlation included. Grid variants not simulated in the last 5 days are simulat
 or not BRAIN has answered for the older ones; a variant whose self or production correlation comes
 back at 0.7 or more is dropped. Checks and correlation requests wait 60 s each; when /check is still
 running but both correlations are under 0.7, it tries the submission (BRAIN refuses it if a check fails).
+A variant BRAIN refuses for a failing check (e.g. self-correlation with a submitted super alpha) is
+dropped and not simulated again for 14 days; a submitted variant is never simulated again (5 Dec).
 `python -m ppminer super sim --account HT52122` simulates the grid by hand; `super list` shows them.
 
 ## Setup

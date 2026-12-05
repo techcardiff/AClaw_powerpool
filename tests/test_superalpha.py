@@ -244,3 +244,51 @@ def test_rate_limited_check_does_not_end_the_lane():
     conn, b = _conn(), B()
     out = superalpha.run_account(conn, "HT52122", dry_run=False, brain=b)
     assert out["submitted"] == 1
+
+
+def test_refused_for_a_failing_check_is_dropped_and_not_simulated_again():
+    twin = [c("SELF_CORRELATION", "FAIL", 0.9965, 0.7), c("PROD_CORRELATION", "PENDING")]
+
+    class Refuses(FakeBrain):
+        def check(self, aid, max_wait=0):
+            raise TimeoutError(aid)                     # /check unanswered: the lane tries a blind submit
+
+        def _poll(self, url, max_wait=0):
+            if "/correlations/" in url:
+                raise TimeoutError(url)
+            return super()._poll(url, max_wait)
+
+        def submit(self, aid):
+            self.tries = getattr(self, "tries", []) + [aid]
+            return {"http": 403, "submitted": False, "body": {"is": {"checks": BASE_OK[:1] + twin}}}
+
+    conn, b = _conn(), Refuses()
+    n = len(superalpha.SELECTIONS) * len(superalpha.COMBOS) * len(superalpha.SCOPES)
+    superalpha.run_account(conn, "HT52122", dry_run=False, brain=b)
+    first = list(b.tries)
+    assert len(first) == superalpha.BLIND_TRIES
+    rows = conn.execute("select status, detail from super_alphas where alpha_id in (?, ?)", first).fetchall()
+    assert all(r["status"] == "failed" and "SELF_CORRELATION=FAIL:0.9965" in r["detail"] for r in rows)
+    # next pass: other variants are tried, the refused ones aren't sent again; after FRESH_DAYS the grid
+    # doesn't simulate the refused or the submitted variants again
+    superalpha.run_account(conn, "HT52122", dry_run=False, brain=b)
+    assert not set(first) & set(b.tries[len(first):])
+    conn.execute("update super_alphas set created_at=datetime('now', '-6 days')")
+    conn.execute("update super_alphas set status='submitted' where alpha_id=(select alpha_id from super_alphas "
+                 "where status='simulated' limit 1)")
+    out = superalpha.run_account(conn, "HT52122", dry_run=False, brain=b)
+    assert out["simulated"] == n - 2 * superalpha.BLIND_TRIES - 1
+
+
+def test_super_submission_fail_on_refusal_ends_the_lane():
+    class Full(FakeBrain):
+        def check(self, aid, max_wait=0):
+            return {"is": {"checks": BASE_OK}}
+
+        def submit(self, aid):
+            self.tries = getattr(self, "tries", 0) + 1
+            return {"http": 403, "submitted": False, "refused": ["SUPER_SUBMISSION=FAIL"]}
+
+    conn, b = _conn(), Full()
+    assert superalpha.run_account(conn, "HT52122", dry_run=False, brain=b)["status"] == "quota_full" and b.tries == 1
+    assert conn.execute("select count(*) from super_alphas where status='failed'").fetchone()[0] == 0
