@@ -32,6 +32,15 @@ No scientific notation (write 0.0001, never 1e-4)."""
 
 NEUTRALIZATIONS = ["MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY"]
 
+# goal="regular" (regular_focus): the same rules, aimed at BRAIN's regular bar instead of the
+# Power Pool one. Our regular near misses almost all failed sub-universe Sharpe or fitness.
+REGULAR_GOAL = """GOAL FOR THIS BATCH: REGULAR alphas, not just Power Pool. Every check must pass:
+Sharpe >= 1.58, fitness >= 1.0, turnover 1-70%, sub-universe Sharpe (it must also earn in the
+larger, more liquid names), no concentrated weight, and self-correlation < 0.7 with our
+submitted alphas. So prefer slow, broad signals: rank(...) or group_rank(..., industry) on the
+outside, windows of 60-252 days, decay 4-12, INDUSTRY or SUBINDUSTRY neutralization; avoid
+signals that only work in small illiquid names or flip often."""
+
 SCHEMA = {
     "type": "object",
     "properties": {"alphas": {"type": "array", "maxItems": 6, "items": {
@@ -75,7 +84,7 @@ def _fields(conn, account, region, delay, dataset, k=40):
 
 
 def explore(conn: sqlite3.Connection, catalog: Catalog, account: str, ds: sqlite3.Row,
-            region: str = "USA", delay: int = 1, theme=None) -> list[dict]:
+            region: str = "USA", delay: int = 1, theme=None, goal: str | None = None) -> list[dict]:
     fields = _fields(conn, account, region, delay, ds["dataset"])
     if not fields:
         return []
@@ -86,7 +95,7 @@ Fields:
 {lines}
 
 {hints.block(conn, account, region, ds['dataset'], theme)}
-Propose up to 6 distinct alphas."""
+{REGULAR_GOAL + chr(10) if goal == "regular" else ""}Propose up to 6 distinct alphas."""
     out = chat_json([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
                     SCHEMA, max_tokens=2000, temperature=0.6)
     results = []

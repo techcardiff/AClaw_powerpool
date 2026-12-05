@@ -422,7 +422,7 @@ def _cycle_env(monkeypatch, tmp_path, ids_seq, prep_seconds):
     conn = connect(str(tmp_path / "pp.db"))
     events, batches = [], list(ids_seq)
 
-    def fake_prepare(c, catalog, account, regions, others, theme, delay0=()):
+    def fake_prepare(c, catalog, account, regions, others, theme, delay0=(), focus=None):
         assert threading.current_thread() is not threading.main_thread()
         events.append(("qwen start", _t.time()))
         _t.sleep(prep_seconds)

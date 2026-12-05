@@ -165,6 +165,7 @@ def run(db_path: str, catalog_dir: str, hours: float = 24 * 365, batch: int = 30
                               market_regions=mx_regions,                         # template exploration in free slots
                               theme=theme,                                       # Lane A theme share
                               delay0=delay0,                                     # Qwen ideas at delay 0
+                              focus=lanes.parse_focus(cfg["accounts"][account].get("regular_focus")),
                               sims_left=left)                                    # daily simulation limit
             except Exception as e:
                 log(f"[{account}] cycle error: {e}")

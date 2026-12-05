@@ -293,6 +293,51 @@ def lane_a(conn: sqlite3.Connection, account: str, n: int, others: list[str] = (
 REGULAR_SHARPE, REGULAR_FITNESS = 1.58, 1.0
 
 
+def parse_focus(cfg: dict | None) -> dict | None:
+    """accounts.<id>.regular_focus = {"scope": "GLB/1", "share": 0.3, "until": "2026-12-31"}:
+    reserve that share of every batch for regular-alpha work in one region/delay (e.g. a third
+    Osmosis scope), which Lane A's theme share otherwise crowds out (5 Dec: 2,400 ASI theme
+    simulations and no GLB in a day). None when absent, malformed or past `until` (New York date)."""
+    if not cfg or not cfg.get("scope"):
+        return None
+    from .quota import ny_now
+    if cfg.get("until") and str(ny_now().date()) > str(cfg["until"]):
+        return None
+    region, _, delay = str(cfg["scope"]).upper().partition("/")
+    try:
+        share = min(0.8, max(0.0, float(cfg.get("share", 0.3))))
+        return {"region": region, "delay": int(delay or 1), "share": share}
+    except ValueError:
+        return None
+
+
+def lane_focus(conn: sqlite3.Connection, account: str, n: int, region: str, delay: int, others: list[str] = (),
+               budget: Budget | None = None, skip_ids: set[int] = frozenset()) -> list[sqlite3.Row]:
+    """Untested ideas in one region/delay for regular_focus, with Lane A's exclusions (the
+    account's and the other account's used families, exact copies, used-up datasets).
+    Templates are left out: they almost never reach the regular bar."""
+    from .theme import Theme
+    import datetime as dt
+    budget = budget or Budget(conn)
+    pp, own = collide_stems(conn, account)
+    o_ids, o_stems, o_exprs = other_accounts(conn, account, list(others))
+    today = dt.date.today()
+    scope = Theme(name=f"focus {region}/{delay}", start=today, end=today, delay=delay, regions={region})
+    rows = shortlist(conn, scope, n=n * 3, statuses=THEME_STATUSES, account=account, skip_done=True,
+                     exclude_stems=pp | own | o_stems, exclude_exprs=submitted_exprs(conn, account) | o_exprs,
+                     exclude_datasets=saturated_datasets(conn, account), max_per_dataset=3,
+                     max_sharpe=SUSPICIOUS_SHARPE, skip_ids=set(skip_ids))
+    picked = []
+    for r in _without(rows, o_ids, n * 3):
+        if len(picked) >= n:
+            break
+        if budget.room(r) <= 0:
+            continue
+        budget.take(r)
+        picked.append(r)
+    return picked
+
+
 def lane_c(conn: sqlite3.Connection, account: str, n: int, others: list[str] = ()) -> list[sqlite3.Row]:
     """Harvested alphas that already looked regular-grade in old sims (any shape).
     Not 'purify': those complex 3-5 dataset alphas failed CONCENTRATED_WEIGHT in 186 of

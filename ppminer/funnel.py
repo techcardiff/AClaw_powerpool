@@ -121,11 +121,15 @@ def pp_parents(conn: sqlite3.Connection, account: str, theme=None) -> list[sqlit
     return out
 
 
-def parents(conn: sqlite3.Connection, account: str) -> list[sqlite3.Row]:
-    """Finished results worth fixing: regular near misses, best Sharpe first."""
-    rows = conn.execute("""select r.*, c.region as cregion, c.id as cid, c.fields from resims r join candidates c
-                           on c.id = r.candidate_id where r.account=? and r.status='done' and r.sharpe >= 1.2
-                           order by r.sharpe desc limit 400""", (account,)).fetchall()
+def parents(conn: sqlite3.Connection, account: str, scope: tuple[str, int] | None = None) -> list[sqlite3.Row]:
+    """Finished results worth fixing: regular near misses, best Sharpe first.
+    scope (region, delay): only results in that region and delay (regular_focus)."""
+    where, args = "", [account]
+    if scope is not None:
+        where, args = " and c.region=? and c.delay=?", [account, scope[0], scope[1]]
+    rows = conn.execute(f"""select r.*, c.region as cregion, c.id as cid, c.fields from resims r join candidates c
+                            on c.id = r.candidate_id where r.account=? and r.status='done' and r.sharpe >= 1.2{where}
+                            order by r.sharpe desc limit 400""", args).fetchall()
     return [r for r in rows if regular_verdict(r["checks"])[0] == "near" and _depth(conn, r["id"]) < MAX_DEPTH]
 
 
@@ -161,13 +165,15 @@ def _pp_fixes(p) -> list[tuple[str, str, dict]]:
 
 
 def next_jobs(conn: sqlite3.Connection, account: str, room: int, budget=None,
-              power_pool: bool = False, theme=None) -> list[tuple[int, str, str, dict, int]]:
+              power_pool: bool = False, theme=None, scope: tuple[str, int] | None = None
+              ) -> list[tuple[int, str, str, dict, int]]:
     """Up to `room` (candidate_id, purpose, expr, settings, parent_resim_id) jobs from the best parent
     that still has untried fixes. `budget` (lanes.Budget) caps parents on used-up fields.
-    power_pool: fix Power Pool near misses outside USA (pp_parents) instead of regular ones."""
+    power_pool: fix Power Pool near misses outside USA (pp_parents) instead of regular ones.
+    scope (region, delay): regular near misses in that scope only (regular_focus)."""
     seen = tried(conn, account)
     total = room
-    for p in (pp_parents(conn, account, theme) if power_pool else parents(conn, account)):
+    for p in (pp_parents(conn, account, theme) if power_pool else parents(conn, account, scope)):
         room = min(total, budget.room(p)) if budget is not None else total
         if room <= 0:
             continue

@@ -133,7 +133,23 @@ def _enqueue(conn, account, lane, purpose, cand_id, expr, settings, parent=None)
 PURPOSE = {"explore": "explore", "rewrite": "rewrite", "template": "template", "transfer": "transfer"}
 
 
-def build_batch(conn, account: str, size: int, c_share: float, others: list[str] = (), theme=None) -> list[int]:
+def focus_jobs(conn, account: str, room: int, focus: dict, others: list[str], budget) -> list[int]:
+    """regular_focus: regular-alpha work in one region/delay, first fixes of that scope's regular
+    near misses (funnel), then untested ideas there. Lane C, purpose 'focus ...'."""
+    from . import funnel
+    scope = (focus["region"], focus["delay"])
+    tag = f"{focus['region']}/{focus['delay']}"
+    ids = []
+    for cid, purpose, expr, st, parent in funnel.next_jobs(conn, account, min(3, room), budget, scope=scope):
+        ids.append(_enqueue(conn, account, "C", f"focus {tag} {purpose}", cid, expr, st, parent))
+    for r in lanes.lane_focus(conn, account, room - len(ids), *scope, others, budget):
+        ids.append(_enqueue(conn, account, "C", f"focus {tag} regular {PURPOSE.get(r['status'], 'harvest')}",
+                            r["id"], submit_expr(r["expr"], r["sharpe"]), settings_for(r)))
+    return ids
+
+
+def build_batch(conn, account: str, size: int, c_share: float, others: list[str] = (), theme=None,
+                focus: dict | None = None) -> list[int]:
     from . import funnel
     # manual jobs from the Search page run first, in the order they were queued
     ids = [r[0] for r in conn.execute("""select id from resims where account=? and status='queued' and lane='M'
@@ -141,11 +157,18 @@ def build_batch(conn, account: str, size: int, c_share: float, others: list[str]
     size -= len(ids)
     if size <= 0:
         return ids
-    n_c = max(1, round(size * c_share))
     from .llm import up
     # template / used-up-field caps for the whole batch; with Qwen down there are no new
     # ideas, so templates may fill it (8-9 Nov: batches shrank to 1-4 alphas, then stopped)
     budget = lanes.Budget(conn) if up() else lanes.Budget(conn, templates=size)
+    if focus:                # regular_focus share first; what it can't fill goes to the lanes below
+        got = focus_jobs(conn, account, max(1, round(size * focus["share"])), focus, others, budget)
+        ids += got
+        size -= len(got)
+        if size <= 0:
+            conn.commit()
+            return ids
+    n_c = max(1, round(size * c_share))
     rows_a = lanes.lane_a(conn, account, size - n_c, others, theme, budget)
     for r in rows_a:
         purpose = PURPOSE.get(r["status"], "harvest")
@@ -494,11 +517,53 @@ def theme_ideas(conn, catalog, account: str, theme, others: list[str] = (), min_
     return added
 
 
+def proven_regular_datasets(conn, account: str, region: str, delay: int = 1) -> list[sqlite3.Row]:
+    """The account's datasets in region/delay that gave regular-grade or near-regular results
+    (Sharpe >= 1.58 and fitness >= 1), most such results first, fewest untested ideas first."""
+    hits: dict[str, int] = {}
+    for (datasets,) in conn.execute(
+            """select c.datasets from resims r join candidates c on c.id = r.candidate_id where r.account=?
+                 and r.status='done' and c.region=? and c.delay=? and r.sharpe >= ? and r.fitness >= ?""",
+            (account, region, delay, lanes.REGULAR_SHARPE, lanes.REGULAR_FITNESS)):
+        for d in json.loads(datasets or "[]"):
+            hits[d] = hits.get(d, 0) + 1
+    if not hits:
+        return []
+    queued = {d: n for d, n in conn.execute(
+        """select json_each.value, count(*) from candidates c, json_each(c.datasets) where c.status='explore'
+             and c.region=? and c.delay=? and not exists (select 1 from resims r where r.candidate_id=c.id and r.account=?)
+           group by 1""", (region, delay, account))}
+    rows = conn.execute(f"""select * from account_datasets where account=? and region=? and delay=?
+                            and dataset in ({','.join('?' * len(hits))})""", (account, region, delay, *hits)).fetchall()
+    return sorted(rows, key=lambda r: (-hits[r["dataset"]], queued.get(r["dataset"], 0)))
+
+
+def focus_ideas(conn, catalog, account: str, focus: dict, others: list[str] = (), min_queue: int = 15,
+                per_pass: int = 3) -> int:
+    """Keep untested ideas in the regular_focus scope: Qwen with the regular goal, on datasets that
+    already gave regular-grade results there, then on unexplored ones (5 Dec: GLB had none left
+    for either account and only 1-2 unexplored datasets)."""
+    from .explore import explore, fresh_datasets, save as save_explore
+    region, delay = focus["region"], focus["delay"]
+    if len(lanes.lane_focus(conn, account, min_queue, region, delay, others)) >= min_queue:
+        return 0
+    picks = proven_regular_datasets(conn, account, region, delay)[:per_pass]
+    picks += fresh_datasets(conn, account, region, delay)[:max(0, per_pass - len(picks))]
+    added = 0
+    for ds in picks:
+        try:
+            added += save_explore(conn, ds, explore(_ro(conn), catalog, account, ds, region, delay=delay,
+                                                    goal="regular"), region, delay)
+        except Exception as e:
+            log(f"  explore {region}/{ds['dataset']} (regular focus) failed: {e}")
+    return added
+
+
 def _db_path(conn) -> str:
     return conn.execute("pragma database_list").fetchone()[2]
 
 
-def prepare(conn, catalog, account: str, regions, others, theme, delay0=()) -> None:
+def prepare(conn, catalog, account: str, regions, others, theme, delay0=(), focus=None) -> None:
     """The idea part of a pass: shape ideas (gen.py), then Qwen's revisions, explore ideas,
     market copies and theme ideas; shape ideas only, more of them, while Qwen is down."""
     from .llm import up
@@ -541,14 +606,18 @@ def prepare(conn, catalog, account: str, regions, others, theme, delay0=()) -> N
         n = theme_ideas(conn, catalog, account, theme, others)
         if n:
             log(f"[{account}] theme {theme.name}: {n} new Qwen ideas")
+    if focus:
+        n = focus_ideas(conn, catalog, account, focus, others)
+        if n:
+            log(f"[{account}] regular focus {focus['region']}/{focus['delay']}: {n} new Qwen ideas")
 
 
-def _prepare_safe(path: str, catalog, account: str, regions, others, theme, delay0=()) -> None:
+def _prepare_safe(path: str, catalog, account: str, regions, others, theme, delay0=(), focus=None) -> None:
     """prepare() in its own thread, on its own connection (sqlite connections stay in their thread)."""
     from .db import connect
     c = connect(path)
     try:
-        prepare(c, catalog, account, regions, others, theme, delay0)
+        prepare(c, catalog, account, regions, others, theme, delay0, focus)
     except Exception as e:
         log(f"[{account}] Qwen ideas: {e}")
     finally:
@@ -557,7 +626,8 @@ def _prepare_safe(path: str, catalog, account: str, regions, others, theme, dela
 
 def cycle(conn, catalog, account: str, *, batch: int = 8, workers: int = 4, c_share: float = 0.375, slots: int = 2,
           regions: list[str] = ("USA",), others: list[str] = (), sims_left: int = 10**9,
-          market_regions: list[str] | None = None, theme=None, delay0: list[str] = ()) -> dict:
+          market_regions: list[str] | None = None, theme=None, delay0: list[str] = (),
+          focus: dict | None = None) -> dict:
     """One round for one account: revise, top up explore ideas, simulate a batch, refresh picks."""
     brain = _brain(account)
     if brain is None:
@@ -568,21 +638,22 @@ def cycle(conn, catalog, account: str, *, batch: int = 8, workers: int = 4, c_sh
     # Qwen tops up ideas for the NEXT pass while this one simulates: run first, it took
     # 5-7 min of every ~33 min pass (7 Nov) with nothing simulating
     prep = threading.Thread(target=_prepare_safe, name=f"qwen-{account}", daemon=True,
-                            args=(_db_path(conn), catalog, account, regions, others, theme, delay0))
+                            args=(_db_path(conn), catalog, account, regions, others, theme, delay0, focus))
     prep.start()
     try:
         return _pass(conn, catalog, brain, account, prep, batch=batch, workers=workers, c_share=c_share,
-                     slots=slots, others=others, sims_left=sims_left, market_regions=market_regions, theme=theme)
+                     slots=slots, others=others, sims_left=sims_left, market_regions=market_regions, theme=theme,
+                     focus=focus)
     finally:
         prep.join()          # never two Qwen threads for one account, even after an error
 
 
 def _pass(conn, catalog, brain, account, prep, *, batch, workers, c_share, slots, others, sims_left,
-          market_regions, theme) -> dict:
-    ids = build_batch(conn, account, min(batch, sims_left), c_share, others, theme)
+          market_regions, theme, focus=None) -> dict:
+    ids = build_batch(conn, account, min(batch, sims_left), c_share, others, theme, focus)
     if not ids:                  # nothing queued yet (first pass, or Qwen fell behind): wait for it
         prep.join()
-        ids = build_batch(conn, account, min(batch, sims_left), c_share, others, theme)
+        ids = build_batch(conn, account, min(batch, sims_left), c_share, others, theme, focus)
     if not ids:
         return {"status": "empty", "sims": 0}
     lanes.set_state(conn, status="simulating", account=account, batch=len(ids))
