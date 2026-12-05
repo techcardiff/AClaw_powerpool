@@ -35,11 +35,22 @@ NEUTRALIZATIONS = ["MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY"]
 # goal="regular" (regular_focus): the same rules, aimed at BRAIN's regular bar instead of the
 # Power Pool one. Our regular near misses almost all failed sub-universe Sharpe or fitness.
 REGULAR_GOAL = """GOAL FOR THIS BATCH: REGULAR alphas, not just Power Pool. Every check must pass:
-Sharpe >= 1.58, fitness >= 1.0, turnover 1-70%, sub-universe Sharpe (it must also earn in the
+Sharpe >= {sharpe}, fitness >= {fitness}, turnover 1-70%, sub-universe Sharpe (it must also earn in the
 larger, more liquid names), no concentrated weight, and self-correlation < 0.7 with our
 submitted alphas. So prefer slow, broad signals: rank(...) or group_rank(..., industry) on the
 outside, windows of 60-252 days, decay 4-12, INDUSTRY or SUBINDUSTRY neutralization; avoid
-signals that only work in small illiquid names or flip often."""
+signals that only work in small illiquid names or flip often.{extra}"""
+# BRAIN's regular bar by delay (limits in its LOW_SHARPE / LOW_FITNESS checks; D0 seen 5 Dec on USA D0)
+REGULAR_BAR = {1: (1.58, 1.0), 0: (2.69, 1.5)}
+D0_NOTE = """
+Delay 0 uses same-day data, so the bar is much higher. Our USA D0 results that cleared it were
+smoothed implied-volatility ratios (put vs call, 120-270 day maturities) with ts_mean and
+group_neutralize: build on signals of that robustness, not fast price reversals."""
+
+
+def regular_goal(delay: int = 1) -> str:
+    sharpe, fitness = REGULAR_BAR.get(delay, REGULAR_BAR[1])
+    return REGULAR_GOAL.format(sharpe=sharpe, fitness=fitness, extra=D0_NOTE if delay == 0 else "")
 
 SCHEMA = {
     "type": "object",
@@ -95,7 +106,7 @@ Fields:
 {lines}
 
 {hints.block(conn, account, region, ds['dataset'], theme)}
-{REGULAR_GOAL + chr(10) if goal == "regular" else ""}Propose up to 6 distinct alphas."""
+{regular_goal(delay) + chr(10) if goal == "regular" else ""}Propose up to 6 distinct alphas."""
     out = chat_json([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
                     SCHEMA, max_tokens=2000, temperature=0.6)
     results = []

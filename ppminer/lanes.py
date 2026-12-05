@@ -293,12 +293,24 @@ def lane_a(conn: sqlite3.Connection, account: str, n: int, others: list[str] = (
 REGULAR_SHARPE, REGULAR_FITNESS = 1.58, 1.0
 
 
+def parse_focuses(cfg) -> list[dict]:
+    """accounts.<id>.regular_focus: one focus (dict) or several (list of dicts), see parse_focus.
+    Shares are kept as given; their sum is capped at 0.8 so the theme and other lanes keep room."""
+    items = cfg if isinstance(cfg, list) else [cfg]
+    out = [f for f in (parse_focus(x) for x in items) if f]
+    total = sum(f["share"] for f in out)
+    if total > 0.8:
+        for f in out:
+            f["share"] = f["share"] * 0.8 / total
+    return out
+
+
 def parse_focus(cfg: dict | None) -> dict | None:
     """accounts.<id>.regular_focus = {"scope": "GLB/1", "share": 0.3, "until": "2026-12-31"}:
     reserve that share of every batch for regular-alpha work in one region/delay (e.g. a third
     Osmosis scope), which Lane A's theme share otherwise crowds out (5 Dec: 2,400 ASI theme
     simulations and no GLB in a day). None when absent, malformed or past `until` (New York date)."""
-    if not cfg or not cfg.get("scope"):
+    if not isinstance(cfg, dict) or not cfg.get("scope"):
         return None
     from .quota import ny_now
     if cfg.get("until") and str(ny_now().date()) > str(cfg["until"]):

@@ -92,3 +92,43 @@ def test_build_batch_reserves_the_focus_share_first(monkeypatch):
     queued.clear()
     runner.build_batch(conn, "A1", 20, 0.375)                # no focus: nothing reserved
     assert not [q for q in queued if q[1].startswith("focus")]
+
+
+def test_parse_focuses_list_and_share_cap():
+    one = lanes.parse_focuses({"scope": "GLB/1", "share": 0.3})
+    assert one == [{"region": "GLB", "delay": 1, "share": 0.3}]
+    two = lanes.parse_focuses([{"scope": "USA/0", "share": 0.3}, {"scope": "GLB/1", "share": 0.2},
+                               {"scope": "ASI/1", "until": "2000-01-01"}])
+    assert [(f["region"], f["delay"]) for f in two] == [("USA", 0), ("GLB", 1)]
+    big = lanes.parse_focuses([{"scope": "USA/0", "share": 0.6}, {"scope": "GLB/1", "share": 0.6}])
+    assert abs(sum(f["share"] for f in big) - 0.8) < 1e-9
+    assert lanes.parse_focuses(None) == []
+
+
+def test_regular_goal_uses_the_delay_0_bar():
+    from ppminer.explore import regular_goal
+    assert "Sharpe >= 1.58" in regular_goal(1) and "Delay 0" not in regular_goal(1)
+    assert "Sharpe >= 2.69" in regular_goal(0) and "fitness >= 1.5" in regular_goal(0) and "Delay 0" in regular_goal(0)
+
+
+def test_build_batch_takes_several_focus_scopes(monkeypatch):
+    from ppminer import funnel
+    queued = []
+    monkeypatch.setattr(funnel, "next_jobs", lambda *a, **k: [])
+    monkeypatch.setattr(runner.lanes, "lane_focus",
+                        lambda conn, a, n, region, delay, others, budget:
+                        [{"id": hash((region, delay, i)) % 10**6, "status": "explore", "expr": "rank(x)", "sharpe": None}
+                         for i in range(n)])
+    monkeypatch.setattr(runner.lanes, "lane_a", lambda conn, a, n, *x, **k: [])
+    monkeypatch.setattr(runner.lanes, "lane_c", lambda *a, **k: [])
+    real_budget = lanes.Budget
+    monkeypatch.setattr(runner.lanes, "Budget", lambda conn, **k: real_budget(None, **k))
+    monkeypatch.setattr("ppminer.llm.up", lambda: True)
+    monkeypatch.setattr(runner, "settings_for", lambda r: {})
+    monkeypatch.setattr(runner, "_enqueue", lambda conn, account, lane, purpose, *a: queued.append(purpose) or len(queued))
+    conn = sqlite3.connect(":memory:")
+    conn.execute("create table resims(id, account, status, lane)")
+    focus = lanes.parse_focuses([{"scope": "USA/0", "share": 0.3}, {"scope": "GLB/1", "share": 0.2}])
+    runner.build_batch(conn, "A1", 20, 0.375, focus=focus)
+    assert sum(p.startswith("focus USA/0") for p in queued) == 6
+    assert sum(p.startswith("focus GLB/1") for p in queued) == 4

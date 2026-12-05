@@ -133,6 +133,11 @@ def _enqueue(conn, account, lane, purpose, cand_id, expr, settings, parent=None)
 PURPOSE = {"explore": "explore", "rewrite": "rewrite", "template": "template", "transfer": "transfer"}
 
 
+def _focus_list(focus) -> list[dict]:
+    """regular_focus as parsed (lanes.parse_focuses): None, one focus dict, or a list of them."""
+    return [] if not focus else focus if isinstance(focus, list) else [focus]
+
+
 def focus_jobs(conn, account: str, room: int, focus: dict, others: list[str], budget) -> list[int]:
     """regular_focus: regular-alpha work in one region/delay, first fixes of that scope's regular
     near misses (funnel), then untested ideas there. Lane C, purpose 'focus ...'."""
@@ -161,8 +166,9 @@ def build_batch(conn, account: str, size: int, c_share: float, others: list[str]
     # template / used-up-field caps for the whole batch; with Qwen down there are no new
     # ideas, so templates may fill it (8-9 Nov: batches shrank to 1-4 alphas, then stopped)
     budget = lanes.Budget(conn) if up() else lanes.Budget(conn, templates=size)
-    if focus:                # regular_focus share first; what it can't fill goes to the lanes below
-        got = focus_jobs(conn, account, max(1, round(size * focus["share"])), focus, others, budget)
+    total = size
+    for f in _focus_list(focus):  # regular_focus shares first; what they can't fill goes to the lanes below
+        got = focus_jobs(conn, account, min(size, max(1, round(total * f["share"]))), f, others, budget)
         ids += got
         size -= len(got)
         if size <= 0:
@@ -606,10 +612,10 @@ def prepare(conn, catalog, account: str, regions, others, theme, delay0=(), focu
         n = theme_ideas(conn, catalog, account, theme, others)
         if n:
             log(f"[{account}] theme {theme.name}: {n} new Qwen ideas")
-    if focus:
-        n = focus_ideas(conn, catalog, account, focus, others)
+    for f in _focus_list(focus):
+        n = focus_ideas(conn, catalog, account, f, others)
         if n:
-            log(f"[{account}] regular focus {focus['region']}/{focus['delay']}: {n} new Qwen ideas")
+            log(f"[{account}] regular focus {f['region']}/{f['delay']}: {n} new Qwen ideas")
 
 
 def _prepare_safe(path: str, catalog, account: str, regions, others, theme, delay0=(), focus=None) -> None:
