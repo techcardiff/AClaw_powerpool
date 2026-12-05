@@ -64,6 +64,12 @@ def todo(conn: sqlite3.Connection, account: str, theme=None) -> list[sqlite3.Row
           and not exists (select 1 from candidates k where k.parent_id = c.id)
           and not exists (select 1 from llm_jobs j where j.candidate_id = c.id and j.kind = 'revise')
         order by abs(r.sharpe) desc""", (account, MAX_DEPTH, *regions)).fetchall()
+    # 5 Dec: revisions on a dataset the other account owns (lanes.dataset_owners) are never handed to
+    # this account, so don't spend Qwen on them
+    from . import lanes
+    others = [a for (a,) in conn.execute("select distinct account from resims where account != ?", (account,))]
+    owned = lanes.owned_elsewhere(conn, account, others)
+    rows = lanes._mine(rows, owned)
     gaps = {r["id"]: theme_gap(r, theme) for r in rows}
     rows = [r for r in rows if gaps[r["id"]] is None or gaps[r["id"]] >= THEME_MIN_GAP or r["new_sharpe"] <= -FLIP_AT]
     # theme rows first, closest to the theme's bar first; the rest keep their order

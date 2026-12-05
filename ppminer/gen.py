@@ -64,15 +64,11 @@ def _used_fields(conn, region: str) -> set[str]:
 
 
 def _others_datasets(conn, account: str, others, region: str) -> set[str]:
-    """Datasets other accounts have simulated or queued in this region: left to them."""
-    out: set[str] = set()
-    for o in others:
-        if o == account:
-            continue
-        for (ds,) in conn.execute("""select distinct k.datasets from resims r join candidates k on k.id = r.candidate_id
-                                     where r.account=? and k.region=?""", (o, region)):
-            out |= set(json.loads(ds or "[]"))
-    return out
+    """Datasets another account owns in this region (lanes.dataset_owners): left to it. Before 5 Dec any
+    dataset the other account had touched was skipped, so the 51 ASI datasets both had used were
+    closed to both accounts' seeds."""
+    return {ds for (rg, ds) in lanes.owned_elsewhere(conn, account, [o for o in others if o != account])
+            if rg == region}
 
 
 def _dataset_order(conn, account: str, region: str, theme) -> list[str]:

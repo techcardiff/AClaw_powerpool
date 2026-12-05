@@ -108,6 +108,14 @@ hadn't finished get 150 s more at the end of the pass, within 20 minutes in all.
 check held the pass for 3 minutes in turn, and on 20 Nov HT52122's session expired before anything
 was submitted.
 
+### One owner per dataset (5 Dec)
+
+Both accounts share one correlation pool, so they shouldn't mine the same data. Each region + dataset
+has one owner (`lanes.dataset_owners`): the account with the most submitted alphas from it, or with none
+submitted, the most simulations. Lane A (Qwen explore and revise ideas, templates, theme slots),
+regular focus, the template seeds and Qwen's revisions skip datasets the other account owns.
+Datasets neither account has used yet stay open to both.
+
 ### Super alphas (HT52122)
 
 `ppminer/superalpha.py`: one super alpha a day (BRAIN's SUPER_SUBMISSION limit), combining the

@@ -153,6 +153,45 @@ def _without(rows, ids: set[int], n: int) -> list[sqlite3.Row]:
     return [r for r in rows if r["id"] not in ids][:n]
 
 
+def dataset_owners(conn: sqlite3.Connection, accounts) -> dict[tuple[str, str], str]:
+    """(region, dataset) -> the one account that mines it. 5 Dec: only gen.py's seeds kept the two
+    accounts apart; Qwen's explore and revise ideas (half of the ASI simulations) went anywhere, both
+    ran ~1,000 simulations on chart_cnn_alpha, and HT52122's submissions from it made YO50689's clean
+    chart_cnn_alpha alphas look like copies in the team's shared correlation pool.
+    Owner: the account with the most submitted alphas from the dataset in that region (those are what
+    the other's alphas collide with); with none submitted, the one with the most simulations."""
+    accounts = list(dict.fromkeys(accounts))
+    if len(accounts) < 2:
+        return {}
+    q = ",".join("?" * len(accounts))
+    score: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
+    for acct, region, ds, sub, sims in conn.execute(
+            f"""select r.account, k.region, d.value,
+                       sum(r.alpha_id in (select alpha_id from account_submitted s where s.account = r.account)),
+                       count(*)
+                from resims r join candidates k on k.id = r.candidate_id, json_each(k.datasets) d
+                where r.account in ({q}) group by 1, 2, 3""", accounts):
+        score.setdefault((region, ds), {})[acct] = (sub or 0, sims)
+    return {k: max(v, key=lambda a: (v[a], -accounts.index(a))) for k, v in score.items()}
+
+
+def owned_elsewhere(conn: sqlite3.Connection, account: str, others) -> set[tuple[str, str]]:
+    """(region, dataset) pairs another account owns (dataset_owners): left to it."""
+    return {k for k, o in dataset_owners(conn, [account, *others]).items() if o != account}
+
+
+def _theirs(row, owned: set[tuple[str, str]]) -> bool:
+    try:
+        dss = json.loads(row["datasets"] or "[]")
+    except (ValueError, TypeError):
+        return False
+    return any((row["region"], d) in owned for d in dss)
+
+
+def _mine(rows, owned: set[tuple[str, str]]) -> list:
+    return [r for r in rows if not _theirs(r, owned)] if owned else list(rows)
+
+
 # Share of Lane A slots by source. On YO50689 (26 Oct) 121 of 232 harvested mixed-category
 # alphas cleared the auto-submit quality bar, versus 0 of 630 single-category ones and
 # 0 of 283 Qwen rewrites/explore ideas, so most slots go where the strength is.
@@ -237,8 +276,9 @@ def usable_ideas(conn: sqlite3.Connection, account: str, others: list[str] = (),
                      exclude_datasets=saturated_datasets(conn, account), max_per_dataset=3,
                      max_sharpe=SUSPICIOUS_SHARPE)
     out: dict[str, int] = {}
+    owned = owned_elsewhere(conn, account, others)
     for r in rows:
-        if r["id"] not in o_ids:
+        if r["id"] not in o_ids and not _theirs(r, owned):
             out[r["region"]] = out.get(r["region"], 0) + 1
             if r["delay"] is not None and r["delay"] != 1:       # e.g. "USA/0", for explore_delay0
                 k = f"{r['region']}/{r['delay']}"
@@ -255,7 +295,9 @@ def lane_a(conn: sqlite3.Connection, account: str, n: int, others: list[str] = (
                   exclude_exprs=submitted_exprs(conn, account) | o_exprs,   # exact copies: tag, don't re-simulate
                   exclude_datasets=saturated_datasets(conn, account), max_per_dataset=3, max_sharpe=SUSPICIOUS_SHARPE,
                   skip_ids=set(skip_ids))
-    pools = [_without(shortlist(conn, None, n=n * 3, statuses=st, **common), o_ids, n) for st, _ in LANE_A_GROUPS]
+    owned = owned_elsewhere(conn, account, others)
+    pools = [_without(_mine(shortlist(conn, None, n=n * 6, statuses=st, **common), owned), o_ids, n)
+             for st, _ in LANE_A_GROUPS]
     picked, seen = [], set()
 
     def take(rows, k):
@@ -280,7 +322,8 @@ def lane_a(conn: sqlite3.Connection, account: str, n: int, others: list[str] = (
         # both accounts chase the same theme in one correlation pool: a theme dataset
         # the other account already simulates is left to it
         taken = theme_datasets(conn, theme, [o for o in others if o != account])
-        rows = [r for r in shortlist(conn, theme, n=n * 3, statuses=THEME_STATUSES, **common) if r["datasets"] not in taken]
+        rows = [r for r in _mine(shortlist(conn, theme, n=n * 6, statuses=THEME_STATUSES, **common), owned)
+                if r["datasets"] not in taken]
         take(_without(rows, o_ids, n), round(n * THEME_SHARE))
     for rows, (_, share) in zip(pools, LANE_A_GROUPS):
         take(rows, max(1, round(n * share)))
@@ -340,7 +383,7 @@ def lane_focus(conn: sqlite3.Connection, account: str, n: int, region: str, dela
                      exclude_datasets=saturated_datasets(conn, account), max_per_dataset=3,
                      max_sharpe=SUSPICIOUS_SHARPE, skip_ids=set(skip_ids))
     picked = []
-    for r in _without(rows, o_ids, n * 3):
+    for r in _without(_mine(rows, owned_elsewhere(conn, account, others)), o_ids, n * 3):
         if len(picked) >= n:
             break
         if budget.room(r) <= 0:
